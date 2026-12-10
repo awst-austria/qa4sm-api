@@ -10,15 +10,22 @@ from urllib3.util.retry import Retry
 import pandas as pd
 from typing import Union, Optional, List
 import os
+import time
 import zipfile
 from pathlib import Path
 from datetime import datetime
 import pprint as pprint
 
-from qa4sm_api.globals import (QA4SM_DOTRC_PATH, ValidationRunNotFoundError,
-                               AuthenticationError, ValidationInstanceError,
-                               _load_dotrc, make_dummy_ok_response,
-                               Qa4smEnvironmentError)
+from qa4sm_api.globals import (
+    QA4SM_DOTRC_PATH,
+    ValidationRunNotFoundError,
+    AuthenticationError,
+    ValidationInstanceError,
+    _load_dotrc,
+    make_dummy_ok_response,
+    Qa4smEnvironmentError,
+    check_upload_name
+)
 
 
 class Response:
@@ -389,6 +396,32 @@ class Session:
         return self._request("POST", url, serialize=serialize,
                              headers=self.headers, json=data, **kwargs)
 
+    def put(self, url, data, serialize=True, **kwargs) -> Response:
+        """
+        Send a PUT request to the API.
+
+        Parameters
+        ----------
+        url: str
+            URL to send the request to
+        data: dict
+            Data to include in the request body
+        serialize: bool, optional
+            Whether the response should be json serialized
+        kwargs:
+            Additional kwargs are passed to requests.put
+
+        Returns
+        -------
+        Response
+            Response from the API
+        """
+        if self.headers is None:
+            raise ValueError("No headers found to put request.")
+
+        return self._request("PUT", url, serialize=serialize,
+                             headers=self.headers, json=data, **kwargs)
+
     def get(self, url, serialize=True, **kwargs) -> Response:
         """
         Send a GET request to the API.
@@ -517,6 +550,8 @@ class Connection:
             Don't print welcome message on login.
         """
         self.session = Session(instance, token, protocol, quiet_login)
+        # upload and manage the user's own datasets
+        self.user_data = UserData(self)
 
     def __repr__(self):
         s = f"{type(self).__module__}.{type(self).__qualname__}"
@@ -696,24 +731,38 @@ class Connection:
         ser['id'] = vers_id
         return ser
 
-    def variable_info(self, var_id) -> pd.Series:
+    def variable_info(self,
+                      version: Union[str, int],
+                      dataset: Optional[Union[str, int]] = None) -> pd.DataFrame:
         """
-        Get information about a dataset variable.
+        Get the variables of a dataset version.
 
         Parameters
         ----------
-        var_id: int
-            The ID of the dataset variable to get information for
+        version: str or int
+            Version name or ID.
+        dataset: str or int, optional
+            Dataset name or ID that the version belongs to.
+            Only required when version is a string.
 
         Returns
         -------
-        ds: pd.Series
-            Information about the dataset variable
+        df: pd.DataFrame
+            One row per variable, indexed by the variable ID. Columns are
+            e.g. 'short_name', 'pretty_name', 'unit', 'min_value',
+            'max_value', 'depth_from', 'depth_to'.
         """
-        re = self.session.get(self.url("dataset-variable", var_id))
-        ds = re.pandas
-        ds['id'] = var_id
-        return ds
+        if isinstance(version, str):
+            vers_id = self.version_id(version, dataset)
+        else:
+            vers_id = version
+
+        r = self.session.get(self.url("dataset-variable-by-version", vers_id))
+        df = pd.DataFrame(r.data)
+        if df.empty:
+            return pd.DataFrame(index=pd.Index([], name='id'))
+
+        return df.set_index('id')
 
     def filter_info(self, filter_id):
         """
@@ -973,6 +1022,64 @@ class Connection:
             self._download_file(
                 self.url("download-statistics-csv"), params, file_out)
 
+    def data_overview(self, own_only: bool = False,
+                      dataset: Optional[Union[str, int]] = None
+                      ) -> pd.DataFrame:
+        """
+        Overview of the datasets, versions and variables available to the
+        user (public datasets, and when logged in also the user's own and
+        shared datasets).
+
+        Parameters
+        ----------
+        own_only: bool, optional (default: False)
+            Only list the datasets that the logged-in user uploaded.
+        dataset: str or int, optional
+            Only list this dataset (name or ID).
+
+        Returns
+        -------
+        df: pd.DataFrame
+            One row per dataset, version and variable, with the columns
+            'dataset_id', 'dataset', 'version_id', 'version', 'variable_id',
+            'variable', 'own' (True for data uploaded by the user).
+        """
+        columns = ["dataset_id", "dataset", "version_id", "version",
+                   "variable_id", "variable", "own"]
+        datasets = self.datasets()
+
+        logged_in = "Authorization" in self.session.client.headers
+        own_ids = set(
+            self.user_data.files(names=False)["dataset_id"].astype(int)) \
+            if logged_in else set()
+
+        if dataset is not None:
+            ds_id = self.dataset_id(dataset) if isinstance(dataset, str) \
+                else int(dataset)
+            datasets = datasets.loc[[ds_id]]
+        if own_only:
+            datasets = datasets[datasets.index.isin(own_ids)]
+
+        # all version names in one request, fetch others one by one
+        version_names = {v["id"]: v["short_name"] for v in self.session.get(
+            self.url("dataset-version")).data}
+
+        rows = []
+        for ds_id, ds in datasets.sort_index().iterrows():
+            for vers_id in sorted(ds["versions"]):
+                if vers_id not in version_names:
+                    version_names[vers_id] = self.session.get(
+                        self.url("dataset-version", vers_id)).data[0][
+                        "short_name"]
+                variables = self.session.get(
+                    self.url("dataset-variable-by-version", vers_id)).data
+                for var in variables or [{"id": None, "short_name": None}]:
+                    rows.append([ds_id, ds["short_name"], vers_id,
+                                 version_names[vers_id], var["id"],
+                                 var["short_name"], ds_id in own_ids])
+
+        return pd.DataFrame(rows, columns=columns)
+
     def run_config_validation(self, config_path, override=None):
         """
         Trigger validation run based on the passed config.
@@ -1001,3 +1108,381 @@ class Connection:
         response = self.run_validation(config)
 
         return response
+
+
+class UserData:
+    """
+    Upload and manage the logged-in user's own datasets ("user data") on
+    QA4SM: upload files, list them, choose the variable to validate, and
+    delete them again. Use it via :attr:`Connection.user_data`, e.g.
+
+    >>> qa4sm = Connection()
+    >>> qa4sm.user_data.upload("my_data.zip", "MY DATA", "v1", variable="sm")
+    >>> qa4sm.user_data.files()
+    >>> qa4sm.user_data.delete("v1", "MY DATA")
+    """
+
+    # columns of files(): IDs and names first, then the other columns
+    # returned by the API for each uploaded file ('dataset', 'version' and
+    # 'variable' are IDs in the API, they are renamed to '..._id')
+    _FILE_COLUMNS = [
+        "id", "dataset_id", "dataset", "version_id", "version",
+        "variable_id", "variable", "file", "original_file_size",
+        "file_name", "owner", "all_variables", "upload_date", "status",
+        "error_message", "log_info", "metadata_submitted", "pk",
+        "get_raw_file_path", "user_groups", "file_size",
+        "owner_validation_list", "is_used_in_validation",
+        "number_of_other_users_validations",
+    ]
+
+    def __init__(self, connection: "Connection"):
+        self.connection = connection
+
+    def __repr__(self):
+        return f"{type(self).__qualname__}({self.connection})"
+
+    @property
+    def session(self) -> Session:
+        return self.connection.session
+
+    def url(self, *args) -> str:
+        return self.connection.url(*args)
+
+    def files(self, names: bool = True) -> pd.DataFrame:
+        """
+        List the data files that the logged-in user has uploaded.
+
+        Parameters
+        ----------
+        names: bool, optional (default: True)
+            Look up the names of the datasets, versions and variables. This
+            needs a few extra requests. If False, the name columns are empty.
+
+        Returns
+        -------
+        df: pd.DataFrame
+            One row per uploaded file, indexed by the file UUID. Columns are
+            'dataset_id', 'dataset', 'version_id', 'version', 'variable_id',
+            'variable' (IDs and names; the variable is the one used in
+            validations), and e.g. 'file_name', 'upload_date', 'status',
+            'file_size', 'is_used_in_validation'.
+        """
+        r = self.session.get(self.url("get-list-of-user-data-files"),
+                             headers=self.session.headers)
+        df = pd.DataFrame(r.data).rename(columns={
+            "dataset": "dataset_id", "version": "version_id",
+            "variable": "variable_id"})
+        # an empty list still gets all columns, so that selecting columns
+        # works the same whether the user has uploads or not
+        columns = list(dict.fromkeys(self._FILE_COLUMNS + list(df.columns)))
+        df = df.reindex(columns=columns).set_index("id")
+
+        if names and not df.empty:
+            df["dataset"] = df["dataset_id"].map(self._dataset_names())
+            df["version"] = df["version_id"].map(
+                self._names_by_id("dataset-version", df["version_id"]))
+            df["variable"] = df["variable_id"].map(
+                self._names_by_id("dataset-variable", df["variable_id"]))
+        return df
+
+    def _dataset_names(self) -> dict:
+        """ Short names of all datasets the user can access, by ID. """
+        return self.connection.datasets(exclude_no_files=False)[
+            "short_name"].to_dict()
+
+    def _names_by_id(self, endpoint: str, ids) -> dict:
+        """
+        Short names of the entries with the passed IDs, by ID. Entries that
+        don't exist (anymore), e.g. because they were deleted in the
+        meantime, are skipped.
+        """
+        names = {}
+        for id_ in pd.Series(ids).dropna().unique():
+            try:
+                r = self.session.get(self.url(endpoint, int(id_)))
+            except requests.exceptions.HTTPError as e:
+                if e.response is not None and e.response.status_code == 404:
+                    continue
+                raise
+            names[id_] = r.data[0]["short_name"]
+        return names
+
+    def file(self, file_uuid: str) -> pd.Series:
+        """
+        Get the information on one data file that the logged-in user
+        has uploaded.
+
+        Parameters
+        ----------
+        file_uuid: str
+            UUID of the uploaded file (index of :func:`files`).
+
+        Returns
+        -------
+        ser: pd.Series
+            File information, e.g. 'status', 'dataset', 'version',
+            'variable', 'all_variables'.
+        """
+        r = self.session.get(self.url("get-user-file-by-id", file_uuid) + "/",
+                             headers=self.session.headers)
+        return pd.Series(r.data[0])
+
+    def file_uuid(self, version: Union[str, int],
+                  dataset: Optional[Union[str, int]] = None) -> str:
+        """
+        Get the UUID of the data file that the logged-in user uploaded for a
+        dataset version.
+
+        Parameters
+        ----------
+        version: str or int
+            Version name or ID. The ID is unique, names can be ambiguous:
+            an error is raised if the name matches more than one version.
+        dataset: str or int, optional
+            Dataset name or ID that the version belongs to.
+            Only required when version is a string.
+
+        Returns
+        -------
+        file_uuid: str
+
+        Raises
+        ------
+        ValueError
+            If the version can't be identified uniquely, or if the user
+            does not own a data file for it.
+        """
+        if isinstance(version, str):
+            if dataset is None:
+                raise ValueError("A dataset (name or ID) is required "
+                                 "when the version is passed by name.")
+            vers_id = self.connection.version_id(version, dataset)
+        else:
+            vers_id = int(version)
+
+        files = self.files(names=False)
+        uuids = files.index[files["version_id"] == vers_id].tolist()
+        if len(uuids) == 0:
+            raise ValueError(
+                f"No uploaded data file owned by user {self.session.user} "
+                f"found for version {vers_id}.")
+        elif len(uuids) > 1:
+            raise ValueError(
+                f"Multiple data files found for version {vers_id}: {uuids}")
+        return uuids[0]
+
+    def _wait_for_preprocessing(self, file_uuid: str,
+                                timeout: Optional[float] = None,
+                                interval: float = 5) -> pd.Series:
+        """
+        After an upload, QA4SM preprocesses the file in the background
+        (reads the variables, picks a soil moisture variable). Wait until
+        that is done.
+
+        Returns
+        -------
+        ser: pd.Series
+            File information after preprocessing.
+        """
+        start = time.time()
+        while True:
+            info = self.file(file_uuid)
+            if info["status"] == "success":
+                return info
+            if info["status"] == "failed":
+                raise ValueError(
+                    f"Preprocessing of uploaded file {file_uuid} failed: "
+                    f"{info['error_message']}")
+            if timeout is not None and time.time() - start > timeout:
+                raise TimeoutError(
+                    f"Preprocessing of uploaded file {file_uuid} not "
+                    f"finished after {timeout} seconds "
+                    f"(status: {info['status']}).")
+            time.sleep(interval)
+
+    def _select_variable(self, file_uuid: str, variable: str,
+                         timeout: Optional[float] = None) -> pd.Series:
+        """ Select the variable of an uploaded file, by file UUID. """
+        info = self._wait_for_preprocessing(file_uuid, timeout=timeout)
+        available = [v["name"] for v in (info["all_variables"] or [])]
+        if variable not in available:
+            raise ValueError(
+                f"Variable '{variable}' not found in uploaded file "
+                f"{file_uuid}. Available variables: {available}")
+
+        self.session.put(
+            self.url("update-metadata", file_uuid) + "/",
+            data={"field_name": "variable_name", "field_value": variable},
+            serialize=False)
+        return info
+
+    def select_variable(self, variable: str, version: Union[str, int],
+                        dataset: Optional[Union[str, int]] = None,
+                        timeout: Optional[float] = None) -> pd.Series:
+        """
+        Choose the soil moisture variable of an uploaded dataset version that
+        is used in validations, like in the QA4SM GUI. Waits until QA4SM has
+        preprocessed the file.
+
+        Parameters
+        ----------
+        variable: str
+            Name of the variable in the file, e.g. "sm".
+        version: str or int
+            Version name or ID.
+        dataset: str or int, optional
+            Dataset name or ID that the version belongs to.
+            Only required when version is a string.
+        timeout: float, optional (default: None)
+            Max. seconds to wait for QA4SM to preprocess the file.
+            None waits as long as it takes (large files can take hours).
+
+        Returns
+        -------
+        ser: pd.Series
+            File information after preprocessing.
+
+        Raises
+        ------
+        ValueError
+            If the variable is not in the file, or preprocessing failed.
+        TimeoutError
+            If preprocessing takes longer than timeout.
+        """
+        file_uuid = self.file_uuid(version, dataset)
+        return self._select_variable(file_uuid, variable, timeout=timeout)
+
+    def delete(self,
+               version: Union[str, int],
+               dataset: Optional[Union[str, int]] = None,
+               keep_dataset: bool = False,
+               dry_run: bool = False) -> Response:
+        """
+        Delete a dataset (version) that was previously uploaded with
+        :func:`upload`. Only data owned by the logged-in user can be deleted.
+
+        Parameters
+        ----------
+        version: str or int
+            Version name or ID. The ID is unique, names can be ambiguous:
+            an error is raised if the name matches more than one version.
+        dataset: str or int, optional
+            Dataset name or ID that the version belongs to.
+            Only required when version is a string.
+        keep_dataset: bool, optional (default: False)
+            Only delete the uploaded data file, but keep the dataset and
+            version entries. By default, the entire dataset is deleted.
+        dry_run: bool, optional
+            Don't perform the actual deletion. Return dummy response.
+
+        Returns
+        -------
+        response: Response
+            Response from server. Dummy OK response for dry_run=True.
+
+        Raises
+        ------
+        ValueError
+            If the version can't be identified uniquely, or if the user
+            does not own a data file for it.
+        """
+        file_uuid = self.file_uuid(version, dataset)
+        endpoint = "delete-only-datafile" if keep_dataset \
+            else "delete-entire-dataset"
+        url = self.url(endpoint, file_uuid) + "/"
+        return self.session.delete(url, serialize=False, dry_run=dry_run)
+
+    def upload(self, file_path, dataset_name: str, version_name: str,
+               variable: Optional[str] = None,
+               timeout: Optional[float] = None) -> Response:
+        """
+        Upload a data file to QA4SM.
+
+        Both names (dataset and version) can have up to 30 characters, see
+        :func:`globals.check_upload_name` for the full rules.
+
+        Parameters
+        ----------
+        file_path: str or Path
+            Local file to upload. Either a .zip file containing CSV (.csv)
+            files, or a NetCDF (.nc/.nc4) file.
+        dataset_name: str
+            Name of the dataset, e.g. "MY_DATASET". Up to 30 characters:
+            letters, digits, blank spaces and @ _ + - only.
+            Must not contain "_and_", "_between_", "_with_" or "_for_".
+        version_name: str
+            Name of the version, e.g. "v1.0". Up to 30 characters:
+            letters, digits and @ _ + - . only.
+        variable: str, optional (default: None)
+            Name of the soil moisture variable in the file to use, e.g.
+            "sm". If None, QA4SM picks one itself. Otherwise this waits
+            until QA4SM has preprocessed the file, then selects the variable.
+        timeout: float, optional (default: None)
+            Only used when a variable is passed: max. seconds to wait for
+            QA4SM to preprocess the file after the upload. None waits as
+            long as it takes (large files can take hours). The upload itself
+            has no time limit.
+
+        Returns
+        -------
+        Response
+            Response from the API.
+
+        Raises
+        ------
+        FileNotFoundError
+            If the file does not exist.
+        ValueError
+            If the dataset name or version name is not valid, or if the
+            variable is not in the file (the file is uploaded anyway).
+        TimeoutError
+            If a variable was passed and preprocessing takes too long.
+        """
+        file_path = Path(file_path)
+        if not file_path.is_file():
+            raise FileNotFoundError(f"No such file: {file_path}")
+
+        metadata = {
+            "dataset_name": check_upload_name(dataset_name, "dataset"),
+            "version_name": check_upload_name(version_name, "version"),
+        }
+
+        # keep the Authorization header, but drop the JSON content type
+        # so that requests can set the multipart boundary itself
+        headers = {k: v for k, v in self.session.headers.items()
+                   if k.lower() != "content-type"}
+
+        url = f"{self.session.api_url}upload-user-data-with-token/{file_path.name}"
+
+        # send the request
+        with open(file_path, "rb") as f:
+            response = self.session._request(
+                        "POST", url, serialize=False, headers=headers,
+                        files={"file": (file_path.name, f)},
+                        data={"metadata": json.dumps(metadata)},
+                        # no read timeout: the server only answers after
+                        # checking the file, which takes long for large files
+                        timeout=(self.session._timeout[0], None))
+
+        if variable is not None:
+            file_uuid = response.response.json()["id"]
+            self._select_variable(file_uuid, variable, timeout=timeout)
+
+        return response
+
+
+if __name__ == '__main__':
+    # Upload the test data to test.qa4sm.eu, then delete it again.
+    # Requires a token for test.qa4sm.eu (e.g. in ~/.qa4smapirc).
+    test_file = "/tmp/europe_cci_gapfilled_2018.nc"
+    con = Connection("test.qa4sm.eu")
+
+    con.user_data.upload(test_file, "apitest", "v1", variable="also_sm")
+    vers_id = con.version_id("v1", "apitest")
+    print(con.user_data.files()[["dataset", "version", "variable",
+                                 "upload_date"]])
+    print(con.variable_info(vers_id)[["short_name", "pretty_name"]])
+
+    con.user_data.delete(vers_id)
+    print(con.user_data.files()[["dataset", "version", "variable",
+                                 "upload_date"]])

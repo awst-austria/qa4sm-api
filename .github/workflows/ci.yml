@@ -62,6 +62,9 @@ jobs:
         env:  # so some of the optional tests can log in to test.qa4sm.eu
           QA4SM_INSTANCE: ${{ secrets.QA4SM_INSTANCE }}
           QA4SM_TOKEN: ${{ secrets.QA4SM_TOKEN }}
+          # QA4SM allows only 20 uploads per hour and user: run the tests
+          # that upload data in only one job
+          QA4SM_SKIP_UPLOAD_TESTS: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13') }}
         run: |
           pytest
       - name: Upload Coverage

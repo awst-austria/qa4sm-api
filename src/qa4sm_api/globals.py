@@ -6,8 +6,9 @@ from pathlib import Path
 import os
 import warnings
 import configparser
-from datetime import datetime
 import requests
+from typing import Optional
+import re
 
 if "QA4SM_DOTRC" in os.environ:
     QA4SM_DOTRC_PATH = Path(os.environ["QA4SM_DOTRC"])
@@ -18,6 +19,80 @@ DEFAULT_INSTANCE = "qa4sm.eu"
 KNOWN_INSTANCES = [
     "qa4sm.eu", "test.qa4sm.eu", "test2.qa4sm.eu", "0.0.0.0:8000"
 ]
+
+# Rules for dataset / version names of user data uploads
+UPLOAD_NAME_MAX_LEN = 30
+_UPLOAD_NAME_PATTERNS = {
+    # letters, digits, @ _ + - and blank spaces
+    "dataset": re.compile(r"[A-Za-z0-9@_+ -]+"),
+    # letters, digits, @ _ + - and dots (e.g. "v1.0")
+    "version": re.compile(r"[A-Za-z0-9@_+.-]+"),
+}
+_UPLOAD_NAME_ALLOWED = {
+    "dataset": "letters, digits, blank spaces and @ _ + -",
+    "version": "letters, digits and @ _ + - .",
+}
+# QA4SM uses these to separate dataset names in validation results, so they
+# must not be part of a dataset name.
+UPLOAD_DATASET_NAME_RESERVED = ("_and_", "_between_", "_with_", "_for_")
+
+
+def check_upload_name(name: str, kind: str = "dataset",
+                      label: Optional[str] = None) -> str:
+    """
+    Check that a dataset or version name is valid for a user data upload.
+
+    Dataset names must
+        - have 1 to 30 characters,
+        - only contain letters (A-Z, a-z), digits (0-9), blank spaces
+          and @ _ + -
+        - not contain "_and_", "_between_", "_with_" or "_for_"
+          (used by QA4SM to separate dataset names in validation results).
+
+    Version names must
+        - have 1 to 30 characters,
+        - only contain letters (A-Z, a-z), digits (0-9) and @ _ + - .
+
+    Parameters
+    ----------
+    name: str
+        Name to check.
+    kind: str, optional (default: "dataset")
+        Either "dataset" or "version".
+    label: str, optional
+        How to call the name in error messages. Default: "<kind> name".
+
+    Returns
+    -------
+    name: str
+        The unchanged name, if it is valid.
+
+    Raises
+    ------
+    ValueError
+        If the name is not valid.
+    """
+    if kind not in _UPLOAD_NAME_PATTERNS:
+        raise ValueError(f"kind must be 'dataset' or 'version', not '{kind}'.")
+    label = label or f"{kind} name"
+
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"The {label} must be a non-empty string.")
+    if len(name) > UPLOAD_NAME_MAX_LEN:
+        raise ValueError(
+            f"The {label} '{name}' is too long ({len(name)} characters, "
+            f"max. {UPLOAD_NAME_MAX_LEN}).")
+    if not _UPLOAD_NAME_PATTERNS[kind].fullmatch(name):
+        raise ValueError(
+            f"The {label} '{name}' contains invalid characters. Only "
+            f"{_UPLOAD_NAME_ALLOWED[kind]} are allowed.")
+    if kind == "dataset":
+        for part in UPLOAD_DATASET_NAME_RESERVED:
+            if part in name:
+                raise ValueError(
+                    f"The {label} '{name}' must not contain '{part}'.")
+    return name
+
 
 
 class Qa4smEnvironmentError(KeyError):

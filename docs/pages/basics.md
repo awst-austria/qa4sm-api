@@ -9,10 +9,10 @@ pip install qa4sm-api
 ```
 
 ## Prerequisites
-Your account needs to be approved to use the API. Go to [https://qa4sm.eu/ui/user-profile](your profile page) 
-and **Request a new API token**. 
+Your account needs to be approved to use the API. Go to [your profile page](https://qa4sm.eu/ui/user-profile)
+and **Request a new API token**.
 
-Afterwards you need to store your token on your PCI in the file `~/.qa4smapirc`.
+Afterwards you need to store your token on your PC in the file `~/.qa4smapirc`.
 You can either do this manually or use the CLI tool as described below.
 
 ### Option 1: Automated Setup with CLI (Recommended)
@@ -101,7 +101,20 @@ version_info = qa4sm.version_info(70)
 
 # Get the time period for a version
 start_date, end_date = qa4sm.get_period(70)
+
+# Overview of all datasets, versions and variables (names and IDs) that are
+# available to you, one row per variable
+overview = qa4sm.data_overview()
+#    dataset_id       dataset  version_id      version  variable_id variable    own
+# 0           1  C3S_combined           1  C3S_V201706            1       sm  False
+# ...
+
+# Only your own uploads, or only one dataset
+overview = qa4sm.data_overview(own_only=True)
+overview = qa4sm.data_overview(dataset="C3S_combined")
 ```
+
+The same overview is available from the command line: `qa4sm list data`.
 
 ### Filter and Variable Information
 
@@ -109,8 +122,14 @@ start_date, end_date = qa4sm.get_period(70)
 # Get details about a data filter
 filter_info = qa4sm.filter_info(1)
 
-# Get details about a dataset variable
-variable_info = qa4sm.variable_info(1)
+# Get the variables of a dataset version (by version ID, or by version and
+# dataset name), as a DataFrame indexed by the variable ID
+variables = qa4sm.variable_info(70)
+variables = qa4sm.variable_info("C3S_V202505", "C3S_combined")
+variables[["short_name", "pretty_name", "unit"]]
+#    short_name pretty_name    unit
+# id
+# 1          sm      C3S_sm  m³/m³
 ```
 
 ### Listing Your Validation Runs
@@ -127,7 +146,8 @@ unfinished = runs[runs['progress'] < 100]
 The same list is available from the command line:
 
 ```bash
-qa4sm list runs
+qa4sm list runs            # compact
+qa4sm list runs --details  # with full names and datasets
 ```
 
 ### Validation Status Monitoring
@@ -220,6 +240,105 @@ config = qa4sm.download_configuration(
 )
 ```
 
+## Uploading Your Own Data
+
+Upload your own soil moisture data, so you can use it as a dataset in validations.
+All functions for your own data are bundled in `qa4sm.user_data`.
+
+```python
+response = qa4sm.user_data.upload(
+    "my_data.zip",               # .zip with CSV files, or .nc/.nc4 file
+    dataset_name="MY_DATASET",   # name of the dataset
+    version_name="v1.0",         # name of the version
+    variable="sm",               # optional: variable to validate
+)
+
+print(response.response.json())   # information on the uploaded file
+```
+
+**Supported file formats:** a `.zip` file containing CSV (`.csv`) files, or a NetCDF (`.nc`/`.nc4`) file.
+
+### Dataset and version names
+
+Both `dataset_name` and `version_name` are required and must have 1 to **30 characters**.
+
+| Name           | Allowed characters                       | Not allowed in the name                 | Examples                            |
+|----------------|------------------------------------------|-----------------------------------------|-------------------------------------|
+| `dataset_name` | letters, digits, spaces, `@` `_` `+` `-` | `_and_`, `_between_`, `_with_`, `_for_` | `MY_DATASET`, `My dataset`, `SM+T`  |
+| `version_name` | letters, digits, `@` `_` `+` `-` `.`     |                                         | `v1`, `v1.0`, `2024-01_fix`         |
+
+QA4SM writes the dataset name into the variable names of the validation results, e.g.
+`R_between_0-ISMN_and_1-MY_DATASET`, and splits them at `_and_`, `_between_`, `_with_` and
+`_for_`. A dataset name like `soil_and_water` would therefore break the results.
+
+Invalid names are, for example, `data.v1` (dot in a dataset name), `v 1` (space in a
+version name), `soil_and_water` (contains `_and_`) and `data/2024` (slash).
+
+`user_data.upload()` checks the names before anything is sent, and raises a `ValueError`
+if one is not valid. You can also check a name yourself:
+
+```python
+from qa4sm_api.client_api import check_upload_name
+
+check_upload_name("MY_DATASET")              # ok, returns the name
+check_upload_name("v1.0", kind="version")    # ok, returns the name
+check_upload_name("v1.0")                    # raises ValueError (dot in dataset name)
+check_upload_name("soil_and_water")          # raises ValueError (contains "_and_")
+```
+
+### Notes
+
+- The response holds the raw HTTP response in `response.response`. A successful upload returns
+  status `201` and information on the stored file. If the server rejects the upload, a
+  `requests.exceptions.HTTPError` is raised; the server's error message is in
+  `error.response.json()["error"]`.
+- After the upload, the service checks and processes the file in the background. When this is
+  done, the dataset appears in `qa4sm.datasets()` and you can use it in a validation configuration.
+- Token-based uploads are limited to 20 per hour.
+- The same upload is available from the command line, see `qa4sm data upload --help`.
+
+### Choosing the variable to validate
+
+If the file contains more than one variable, pass `variable` to `upload()` to choose the one
+used in validations. QA4SM first processes the file in the background, so `upload()` then
+waits until that is done (this can take long for large files; limit it with `timeout`, in
+seconds). Without `variable`, QA4SM picks a soil moisture variable itself and `upload()`
+returns right after the upload.
+
+You can also change the variable later, e.g. for the version `v1.0` of `MY_DATASET`:
+
+```python
+qa4sm.user_data.select_variable("sm", "v1.0", "MY_DATASET")
+qa4sm.variable_info("v1.0", "MY_DATASET")   # check the selected variable
+```
+
+`select_variable()` raises a `ValueError` that lists the available variables if the
+variable is not in the file.
+
+### Listing and deleting your data
+
+```python
+files = qa4sm.user_data.files()        # one row per uploaded file
+print(files[["dataset_id", "dataset", "version_id", "version", "variable", "status"]])
+#                                       dataset_id  dataset     version_id  version  variable  status
+# id
+# 4bc0542f-588f-4034-b37f-51d34ce7c00b         234  MY_DATASET         534  v1.0     sm        success
+
+# Delete the dataset with version "v1.0" of "MY_DATASET" (or pass the version ID)
+qa4sm.user_data.delete("v1.0", "MY_DATASET")
+
+# Delete only the data file, but keep the dataset and version entries
+qa4sm.user_data.delete("v1.0", "MY_DATASET", keep_dataset=True)
+```
+
+As long as a validation run uses the dataset, QA4SM keeps the dataset entries, so that the run
+stays valid: delete only the data file (`keep_dataset=True`), or delete the validation run(s)
+first (see below). `files()["is_used_in_validation"]` tells you if a dataset is used.
+
+Only data you uploaded yourself can be deleted. If a version name is not unique (e.g. the same
+name exists in a public dataset), pass the version ID instead; you find it in
+`qa4sm.user_data.files()["version_id"]`.
+
 ## Delete Validation Run
 
 Remove one of **your** online validation runs via its ID.
@@ -291,11 +410,14 @@ Common exceptions you may encounter:
 ```python
 from qa4sm_api.globals import ValidationRunNotFoundError, ValidationInstanceError
 
+# validation_status() returns 'NOT FOUND' for unknown runs, other functions
+# raise an error
 try:
-    status = qa4sm.validation_status("invalid-run-id")
+    start_time, end_time = qa4sm.validation_time("invalid-run-id")
 except ValidationRunNotFoundError:
     print("Validation run not found")
 
+# The instance is not in your ~/.qa4smapirc file
 try:
     connection = Connection(instance="unknown-instance", token="auto")
 except ValidationInstanceError:
