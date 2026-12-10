@@ -333,7 +333,7 @@ def cli_download_conf(run_id: str, out_path: str, instance: str) -> None:
               f"{instance}. Make sure the run exists.")
     else:
         print(f"Configuration stored at "
-              f"{os.path.join(out_path, f"{run_id}.json")}")
+              f"{os.path.join(out_path, run_id + '.json')}")
 
 
 @download.command(
