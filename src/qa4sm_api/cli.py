@@ -4,13 +4,42 @@
 
 import os
 import click
+import requests
 from importlib.metadata import version
 
 from qa4sm_api.globals import (
     DEFAULT_INSTANCE, KNOWN_INSTANCES, QA4SM_DOTRC_PATH,
     _connect_with_credentials, _write_dotrc, _load_dotrc
 )
-from qa4sm_api.client_api import Connection
+from qa4sm_api.client_api import Connection, check_upload_name
+
+
+def _http_error_message(error: requests.exceptions.HTTPError) -> str:
+    """ Error message from the server's response, or the HTTP error. """
+    try:
+        return error.response.json()["error"]
+    except Exception:
+        return str(error)
+
+
+def _echo_table(df) -> None:
+    """ Print a DataFrame with left-aligned columns, similar to `column -t`. """
+    df = df.astype(object).where(df.notna(), "-")
+    widths = {col: max(len(str(col)), df[col].astype(str).str.len().max())
+              for col in df.columns}
+    click.echo("  ".join(
+        str(col).ljust(widths[col]) for col in df.columns).rstrip())
+    for _, row in df.iterrows():
+        click.echo("  ".join(
+            str(row[col]).ljust(widths[col]) for col in df.columns).rstrip())
+
+
+def _upload_name_callback(ctx, param, value):
+    try:
+        kind = "dataset" if param.name == "name" else "version"
+        return check_upload_name(value, kind, label=f"--{param.name}")
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
 
 
 instance_option = click.option(
@@ -53,10 +82,10 @@ def list_():
     pass
 
 
-@cli.group(short_help="UPLOAD DATA, see 'qa4sm upload --help'.")
-def upload():
+@cli.group(short_help="DATA COMMANDS, see `qa4sm data --help`.")
+def data():
     """
-    Upload data to QA4SM.
+    Manage user data on QA4SM.
     """
     pass
 
@@ -129,15 +158,35 @@ def cli_check(instance: str) -> None:
         click.echo("Failed! Please make sure you have configured your "
                    ".qa4smapirc file correctly.")
 
+RUN_NAME_MAX_LEN = 30
+
+
+def _shorten(text, max_len: int) -> str:
+    """ Cut text to max_len characters, mark cut text with "…". """
+    text = "" if text is None else str(text)
+    return text if len(text) <= max_len else text[:max_len - 1] + "…"
+
+
 @list_.command(
     "runs",
     short_help="List your validation runs."
 )
+@click.option(
+    "--details", "-d",
+    is_flag=True,
+    help="Show the full run names and the datasets of each run."
+)
 @instance_option
-def cli_runs(instance: str) -> None:
+def cli_runs(details: bool, instance: str) -> None:
     """
     List all validation runs of the user whose token is stored for the
-    chosen instance.
+    chosen instance. By default, long run names are shortened.
+    Use the run ID to download results, e.g. `qa4sm download results ID`.
+
+    \b
+    Example:
+      qa4sm list runs
+      qa4sm list runs --details
     """
     qa4sm = Connection(instance, token='file')
     runs = qa4sm.my_validation_runs()
@@ -146,16 +195,69 @@ def cli_runs(instance: str) -> None:
         click.echo(f"No validation runs found on {instance}.")
         return
 
-    runs['datasets'] = runs['datasets'].str.join("; ")
     runs['progress'] = runs['progress'].astype(str) + "%"
-    runs = runs.reset_index()
-    # Left-align all columns, similar to `column -t`
-    widths = {col: max(len(col), runs[col].astype(str).str.len().max())
-              for col in runs.columns}
-    click.echo("  ".join(col.ljust(widths[col]) for col in runs.columns))
-    for _, row in runs.iterrows():
-        click.echo("  ".join(
-            str(row[col]).ljust(widths[col]) for col in runs.columns))
+    if details:
+        runs['datasets'] = runs['datasets'].str.join(", ")
+        runs = runs[['name', 'progress', 'datasets']].copy()
+    else:
+        runs['name'] = runs['name'].map(
+            lambda n: _shorten(n, RUN_NAME_MAX_LEN))
+        runs = runs[['name', 'progress']].copy()
+    runs['name'] = runs['name'].replace("", None)
+    _echo_table(runs.reset_index())
+
+
+@list_.command(
+    "data",
+    short_help="List available datasets, versions and variables."
+)
+@click.option(
+    "--mine",
+    is_flag=True,
+    help="Only list the datasets that you uploaded."
+)
+@click.option(
+    "--dataset",
+    default=None,
+    help="Only list this dataset (name or ID)."
+)
+@instance_option
+def cli_list_data(mine: bool, dataset: str, instance: str) -> None:
+    """
+    List the datasets, versions and variables (names and IDs) that are
+    available to you: public datasets and, if a token is stored for the
+    instance, also your own and shared datasets. Use the IDs in a validation
+    configuration.
+
+    \b
+    Example:
+      qa4sm list data
+      qa4sm list data --mine
+      qa4sm list data --dataset C3S_combined
+    """
+    qa4sm = Connection(instance, token='auto')
+    logged_in = "Authorization" in qa4sm.session.client.headers
+    if mine and not logged_in:
+        raise click.ClickException(
+            f"--mine requires a stored token for {instance}, "
+            f"run `qa4sm api setup` first.")
+    if dataset is not None and dataset.isdigit():
+        dataset = int(dataset)
+
+    try:
+        overview = qa4sm.data_overview(own_only=mine, dataset=dataset)
+    except (ValueError, KeyError) as e:
+        raise click.ClickException(f"Dataset {dataset} not found.") from e
+
+    if overview.empty:
+        click.echo(f"No datasets found on {instance}.")
+        return
+
+    if not logged_in:
+        overview = overview.drop(columns="own")
+    else:
+        overview["own"] = overview["own"].map({True: "yes", False: ""})
+    _echo_table(overview)
 
 
 @cli.command(
@@ -268,61 +370,135 @@ def cli_download_results(run_id: str, out_path: str, instance: str) -> None:
     qa4sm.download_results(run_id, out_path, force_download=True)
 
 
-@upload.command(
-    "dataset",
+@data.command(
+    "upload",
     short_help="Upload a user dataset."
 )
 @click.argument(
     "FILE_PATH",
-    type=click.Path(exists=True,
-    dir_okay=False)
+    type=click.Path(exists=True, dir_okay=False)
 )
 @click.option(
-    "--short_name",
+    "--name",
     required=True,
-    help="Short internal name of the dataset."
+    callback=_upload_name_callback,
+    help="Name of the dataset."
 )
 @click.option(
     "--version",
-    "version_name",
     required=True,
-    help='Version label, e.g. "v1.0".'
+    callback=_upload_name_callback,
+    help='Name of the version, e.g. "v1.0".'
 )
 @click.option(
-    "--pretty_name",
+    "--variable",
     default=None,
-    help="Display name (defaults to --short_name)."
-)
-@click.option(
-    "--meta",
-    multiple=True,
-    metavar="KEY=VALUE",
-    help="Additional metadata, can be repeated."
+    help="Variable in the file to validate, e.g. \"sm\". "
+         "If not given, QA4SM picks one."
 )
 @instance_option
-def cli_upload_dataset(file_path, short_name, version_name, pretty_name,
-                       meta, instance):
+def cli_upload_dataset(file_path, name, version, variable, instance):
     """
     Upload a data file to QA4SM.
 
     \b
+    Names must have at most 30 characters:
+      --name     letters, digits, spaces and @ _ + -  (no "_and_",
+                 "_between_", "_with_", "_for_")
+      --version  letters, digits and @ _ + - .
+
+    \b
     Arguments:
       FILE_PATH  Path to the data file (zip with CSV data or NetCDF file) to upload.
+
+    With --variable, the command waits until QA4SM has processed the file
+    (this can take long for large files), then selects the variable.
+
+    \b
+    Example:
+      qa4sm data upload my_data.zip --name MY_DATASET --version v1.0
+      qa4sm data upload my_data.nc --name MY_DATASET --version v1.0 --variable sm
     """
-    extra = {}
-    for item in meta:
-        if "=" not in item:
-            raise click.BadParameter(
-                f"'{item}' is not KEY=VALUE", param_hint="--meta")
-        key, value = item.split("=", 1)
-        extra[key] = value
-
     qa4sm = Connection(instance, token='file')
-    resp = qa4sm.upload_user_data(
-        file_path, dataset_name=short_name, version_name=version_name,
-        dataset_pretty_name=pretty_name, **extra)
+    try:
+        qa4sm.user_data.upload(file_path, dataset_name=name,
+                               version_name=version, variable=variable)
+    except requests.exceptions.HTTPError as e:
+        raise click.ClickException(
+            f"Upload failed: {_http_error_message(e)}") from e
+    except (ValueError, TimeoutError) as e:
+        # raised after the upload, while selecting the variable
+        raise click.ClickException(
+            f"Uploaded {file_path} as {name} {version}, but could not "
+            f"select the variable: {e}") from e
 
-    if resp.response.ok:
-        click.echo(f"Uploaded {file_path} as {short_name} {version_name}.")
-    else:
-        raise click.ClickException(f"Upload failed: {response.text}")
+    msg = f"Uploaded {file_path} as {name} {version}"
+    if variable is not None:
+        msg += f", variable: {variable}"
+    click.echo(msg + ".")
+
+
+@data.command(
+    "delete",
+    short_help="Delete a user dataset that you uploaded."
+)
+@click.argument("VERSION")
+@click.option(
+    "--dataset",
+    default=None,
+    help="Name or ID of the dataset. Required if VERSION is a name."
+)
+@click.option(
+    "--keep-dataset",
+    is_flag=True,
+    help="Only delete the data file, keep the dataset and version entries."
+)
+@click.option(
+    "--yes", "-y",
+    is_flag=True,
+    help="Don't ask for confirmation."
+)
+@instance_option
+def cli_delete_dataset(version, dataset, keep_dataset, yes, instance):
+    """
+    Delete a dataset that you uploaded. This can't be undone.
+
+    \b
+    Arguments:
+      VERSION  Version ID, or version name together with --dataset.
+               See `qa4sm list data --mine`.
+
+    \b
+    Example:
+      qa4sm data delete 795
+      qa4sm data delete v1.0 --dataset MY_DATASET
+    """
+    qa4sm = Connection(instance, token='file')
+    if version.isdigit():
+        version = int(version)
+    if dataset is not None and dataset.isdigit():
+        dataset = int(dataset)
+
+    try:
+        file_uuid = qa4sm.user_data.file_uuid(version, dataset)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+
+    # show what will be deleted
+    file_info = qa4sm.user_data.files().loc[file_uuid]
+    ds_id, vers_id = int(file_info["dataset"]), int(file_info["version"])
+    ds_name = qa4sm.dataset_info(ds_id)["short_name"]
+    vers_name = qa4sm.version_info(vers_id)["short_name"]
+    what = "the data file of" if keep_dataset else "the dataset"
+    description = (f"{what} {ds_name} (ID {ds_id}), version {vers_name} "
+                   f"(ID {vers_id}), file {file_info['file_name']}")
+
+    if not yes:
+        click.confirm(f"Delete {description} on {instance}?", abort=True)
+
+    try:
+        qa4sm.user_data.delete(vers_id, keep_dataset=keep_dataset)
+    except requests.exceptions.HTTPError as e:
+        raise click.ClickException(
+            f"Delete failed: {_http_error_message(e)}") from e
+    click.echo(f"Deleted {description}.")

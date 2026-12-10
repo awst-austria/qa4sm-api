@@ -1,4 +1,6 @@
 import os
+import json
+import uuid
 
 import tempfile
 import unittest
@@ -138,10 +140,19 @@ class TestConnectionTestInstance(unittest.TestCase):
         assert vers["id"] == 70
 
     def test_get_variable_info(self):
-        id = 1
-        var = self.con.variable_info(id)
-        assert var["short_name"] == "sm"
-        assert var["id"] == id
+        var = self.con.variable_info("ESA_CCI_RZSM_V09_2", "ESA_CCI_RZSM")
+        also_var = self.con.variable_info(68)
+        assert isinstance(var, pd.DataFrame)
+        assert var.equals(also_var)
+        assert var.index.tolist() == [20, 21, 22, 23]
+        assert var.iloc[0]["short_name"] == "rzsm_1"
+        assert var.loc[20, "short_name"] == "rzsm_1"
+
+    def test_get_variable_info_keeps_service_order(self):
+        # GLDAS has several variables, the service lists them by depth
+        var = self.con.variable_info(7)
+        assert var.index.tolist() == [5, 6, 7, 8]
+        assert var.loc[5, "short_name"] == "SoilMoi0_10cm_inst"
 
     def test_get_filter_info(self):
         id = 1
@@ -349,6 +360,345 @@ class TestErrorCases(unittest.TestCase):
     def test_validation_instance_error(self):
         error = ValidationInstanceError("msg")
         assert "msg" in str(error)
+
+
+TEST_UPLOAD_ZIP = Path(__file__).parent / "test_data_csv.zip"
+
+
+class TestDataOverview(unittest.TestCase):
+    """ Connection.data_overview, API calls are mocked. """
+
+    def setUp(self):
+        self.con = Connection(instance="test.qa4sm.eu", token="None")
+        self.con.session.client.headers["Authorization"] = "Token abc"
+        self.datasets = pd.DataFrame(
+            {"short_name": ["C3S", "MY DATA"], "versions": [[10, 11], [534]]},
+            index=[1, 234])
+        variables = {10: [{"id": 1, "short_name": "sm"}],
+                     11: [{"id": 1, "short_name": "sm"}],
+                     534: [{"id": 600, "short_name": "also_sm"}]}
+
+        def get(url, **kwargs):
+            if url.endswith("/dataset-version"):  # bulk list, no 534
+                data = [{"id": 10, "short_name": "v10"},
+                        {"id": 11, "short_name": "v11"}]
+            elif url.endswith("/dataset-version/534"):
+                data = [{"id": 534, "short_name": "v1"}]
+            else:
+                data = variables[int(url.rsplit("/", 1)[1])]
+            return Response(data, serialize=False)
+        self.get = get
+
+    def _overview(self, **kwargs):
+        files = pd.DataFrame({"dataset": [234], "version": [534]},
+                             index=pd.Index(["uuid-1"], name="id"))
+        with patch.object(self.con, "datasets", return_value=self.datasets), \
+                patch.object(self.con.user_data, "files", return_value=files), \
+                patch.object(self.con.session, "get", side_effect=self.get):
+            return self.con.data_overview(**kwargs)
+
+    def test_all(self):
+        df = self._overview()
+        assert list(df.columns) == ["dataset_id", "dataset", "version_id",
+                                    "version", "variable_id", "variable",
+                                    "own"]
+        assert df.values.tolist() == [
+            [1, "C3S", 10, "v10", 1, "sm", False],
+            [1, "C3S", 11, "v11", 1, "sm", False],
+            [234, "MY DATA", 534, "v1", 600, "also_sm", True]]
+
+    def test_own_only(self):
+        df = self._overview(own_only=True)
+        assert df["dataset_id"].tolist() == [234]
+
+    def test_one_dataset(self):
+        df = self._overview(dataset=1)
+        assert df["version_id"].tolist() == [10, 11]
+
+
+
+class TestUserDataMocked(unittest.TestCase):
+    """ Upload / delete of user data, API calls are mocked. """
+
+    def setUp(self):
+        self.con = Connection(instance="test.qa4sm.eu", token="None")
+        self.con.session.headers = {"Authorization": "Token abc",
+                                    "Content-Type": "application/json"}
+        self.files = pd.DataFrame(
+            {"dataset": [234, 235], "version": [534, 535]},
+            index=pd.Index(["uuid-534", "uuid-535"], name="id"))
+
+    def test_upload_request(self):
+        with patch.object(self.con.session, "_request") as mock:
+            mock.return_value = "ok"
+            re = self.con.user_data.upload(TEST_UPLOAD_ZIP, "MY DATA", "v1.0")
+        assert re == "ok"
+        args, kwargs = mock.call_args
+        assert args == ("POST", "https://test.qa4sm.eu/api/"
+                        "upload-user-data-with-token/test_data_csv.zip")
+        assert kwargs["headers"] == {"Authorization": "Token abc"}
+        assert kwargs["files"]["file"][0] == "test_data_csv.zip"
+        assert json.loads(kwargs["data"]["metadata"]) == {
+            "dataset_name": "MY DATA", "version_name": "v1.0"}
+        # large uploads: connect timeout, but no read timeout
+        assert kwargs["timeout"] == (self.con.session._timeout[0], None)
+
+    def test_upload_invalid(self):
+        with patch.object(self.con.session, "_request") as mock:
+            with pytest.raises(FileNotFoundError):
+                self.con.user_data.upload("/nonexistent.zip", "a", "b")
+            with pytest.raises(ValueError):
+                self.con.user_data.upload(TEST_UPLOAD_ZIP, "a_and_b", "v1")
+            with pytest.raises(ValueError):
+                self.con.user_data.upload(TEST_UPLOAD_ZIP, "a", "v 1")
+        mock.assert_not_called()
+
+    def _upload_with_variable(self, variable, statuses):
+        """ Mock upload, followed by preprocessing with the given status
+        sequence. Returns the mock for the session's _request. """
+        infos = [pd.Series({
+            "status": st, "error_message": "bad file",
+            "all_variables": [{"name": "sm"}, {"name": "also_sm"}]})
+            for st in statuses]
+        upload_response = Mock()
+        upload_response.response.json.return_value = {"id": "uuid-1"}
+        with patch.object(self.con.session, "_request",
+                          return_value=upload_response) as mock, \
+                patch.object(self.con.user_data, "file",
+                             side_effect=infos), \
+                patch("qa4sm_api.client_api.time.sleep"):
+            self.con.user_data.upload(TEST_UPLOAD_ZIP, "MY DATA", "v1.0",
+                                      variable=variable)
+        return mock
+
+    def test_upload_select_variable(self):
+        mock = self._upload_with_variable(
+            "also_sm", ["preprocessing", "preprocessing", "success"])
+        assert mock.call_count == 2  # upload, then select variable
+        args, kwargs = mock.call_args
+        assert args == ("PUT", "https://test.qa4sm.eu/api/"
+                        "update-metadata/uuid-1/")
+        assert kwargs["json"] == {"field_name": "variable_name",
+                                  "field_value": "also_sm"}
+
+    def test_upload_no_variable(self):
+        # service picks the variable, no waiting, no extra request
+        mock = self._upload_with_variable(None, [])
+        assert mock.call_count == 1
+
+    def test_upload_variable_not_in_file(self):
+        with pytest.raises(ValueError, match="Available variables"):
+            self._upload_with_variable("nope", ["success"])
+
+    def test_wait_for_preprocessing_timeout(self):
+        info = pd.Series({"status": "preprocessing"})
+        with patch.object(self.con.user_data, "file", return_value=info), \
+                patch("qa4sm_api.client_api.time.sleep"), \
+                patch("qa4sm_api.client_api.time.time",
+                      side_effect=[0, 5, 11]):
+            with pytest.raises(TimeoutError):
+                self.con.user_data._wait_for_preprocessing("uuid-1", timeout=10)
+
+    def test_upload_preprocessing_failed(self):
+        with pytest.raises(ValueError, match="bad file"):
+            self._upload_with_variable("sm", ["preprocessing", "failed"])
+
+    def test_files_empty(self):
+        # no uploads: empty table, but with the usual columns
+        with patch.object(self.con.session, "_request",
+                          return_value=Response([], serialize=False)):
+            files = self.con.user_data.files()
+        assert files.empty
+        assert files.index.name == "id"
+        _ = files[["dataset", "version", "upload_date", "status"]]
+
+    def test_files_keeps_unknown_columns(self):
+        data = [{"id": "uuid-1", "dataset": 1, "version": 2,
+                 "new_field": "x"}]
+        with patch.object(self.con.session, "_request",
+                          return_value=Response(data, serialize=False)):
+            files = self.con.user_data.files()
+        assert files.loc["uuid-1", "new_field"] == "x"
+        assert files.loc["uuid-1", "version"] == 2
+        assert "upload_date" in files.columns
+
+    def test_select_variable_by_name(self):
+        info = pd.Series({"status": "success",
+                          "all_variables": [{"name": "sm"},
+                                            {"name": "also_sm"}]})
+        with patch.object(self.con.user_data, "files",
+                          return_value=self.files), \
+                patch.object(self.con, "version_id", return_value=535), \
+                patch.object(self.con.user_data, "file", return_value=info), \
+                patch.object(self.con.session, "_request") as mock:
+            self.con.user_data.select_variable("also_sm", "v1.0", "MY DATA")
+        args, kwargs = mock.call_args
+        assert args == ("PUT", "https://test.qa4sm.eu/api/"
+                        "update-metadata/uuid-535/")
+        assert kwargs["json"]["field_value"] == "also_sm"
+
+    def test_delete_by_id(self):
+        with patch.object(self.con.user_data, "files",
+                          return_value=self.files), \
+                patch.object(self.con.session, "_request") as mock:
+            self.con.user_data.delete(535)
+            mock.assert_called_once()
+            args, _ = mock.call_args
+            assert args == ("DELETE", "https://test.qa4sm.eu/api/"
+                            "delete-entire-dataset/uuid-535/")
+
+            self.con.user_data.delete(534, keep_dataset=True)
+            args, _ = mock.call_args
+            assert args == ("DELETE", "https://test.qa4sm.eu/api/"
+                            "delete-only-datafile/uuid-534/")
+
+    def test_delete_by_name(self):
+        with patch.object(self.con.user_data, "files",
+                          return_value=self.files), \
+                patch.object(self.con, "version_id",
+                             return_value=534) as mock_vid, \
+                patch.object(self.con.session, "_request") as mock:
+            self.con.user_data.delete("v1.0", "MY DATA")
+            mock_vid.assert_called_once_with("v1.0", "MY DATA")
+            args, _ = mock.call_args
+            assert args[1].endswith("delete-entire-dataset/uuid-534/")
+
+    def test_delete_dry_run(self):
+        with patch.object(self.con.user_data, "files",
+                          return_value=self.files), \
+                patch.object(self.con.session, "_request") as mock:
+            re = self.con.user_data.delete(534, dry_run=True)
+        mock.assert_not_called()
+        assert re.response.status_code == 200
+
+    def test_delete_errors(self):
+        with patch.object(self.con.user_data, "files",
+                          return_value=self.files), \
+                patch.object(self.con.session, "_request") as mock:
+            # version name without dataset
+            with pytest.raises(ValueError, match="dataset"):
+                self.con.user_data.delete("v1.0")
+            # not owned by the user / no file
+            with pytest.raises(ValueError, match="No uploaded data file"):
+                self.con.user_data.delete(999)
+        mock.assert_not_called()
+
+        # more than one file for the same version
+        files = pd.DataFrame({"dataset": [234, 234], "version": [534, 534]},
+                             index=pd.Index(["uuid-a", "uuid-b"], name="id"))
+        with patch.object(self.con.user_data, "files", return_value=files), \
+                patch.object(self.con.session, "_request") as mock:
+            with pytest.raises(ValueError, match="Multiple data files"):
+                self.con.user_data.delete(534)
+        mock.assert_not_called()
+
+        # version name is ambiguous
+        versions = pd.DataFrame({"short_name": ["v1", "v1"],
+                                 "pretty_name": ["a", "b"]}, index=[1, 2])
+        with patch.object(self.con, "versions", return_value=versions):
+            with pytest.raises(ValueError, match="Multiple"):
+                self.con.user_data.delete("v1", "MY DATA")
+
+
+# All datasets that the tests upload get this prefix (+ a random suffix), so
+# that leftovers from failed or aborted test runs can be found and deleted.
+TEST_DATASET_PREFIX = "qa4smapi-pytest-"
+
+
+def make_test_dataset_name() -> str:
+    """ Unique name for a test upload (max. 30 characters). """
+    return f"{TEST_DATASET_PREFIX}{uuid.uuid4().hex[:8]}"
+
+
+def cleanup_test_uploads(con: Connection) -> list:
+    """
+    Delete all uploads of the logged-in user whose dataset name starts with
+    TEST_DATASET_PREFIX. Raises an error if any of them can't be deleted.
+
+    Returns
+    -------
+    deleted: list
+        Version IDs of the deleted test uploads.
+    """
+    def _test_versions():
+        files = con.user_data.files()
+        if files.empty:
+            return []
+        names = con.datasets(exclude_no_files=False)["short_name"]
+        return [int(row["version"]) for _, row in files.iterrows()
+                if str(names.get(row["dataset"], "")).startswith(
+                    TEST_DATASET_PREFIX)]
+
+    deleted, errors = [], []
+    for vers_id in _test_versions():
+        try:
+            con.user_data.delete(vers_id)
+            deleted.append(vers_id)
+        except Exception as e:
+            errors.append(f"version {vers_id}: {e}")
+
+    remaining = _test_versions()
+    if errors or remaining:
+        raise RuntimeError(
+            f"Could not delete test uploads {remaining} on "
+            f"{con.session.instance}: {errors}")
+    return deleted
+
+
+@pytest.mark.skipif(QA4SM_ACCESS is None or
+                    "test.qa4sm.eu" not in QA4SM_ACCESS,
+                    reason="No Access credentials available.")
+class TestUserDataRoundTrip(unittest.TestCase):
+    """
+    Upload test data to test.qa4sm.eu, then delete it again.
+
+    Test uploads from earlier runs that were not deleted are removed before
+    the tests start. Uploads of this run are removed after the tests,
+    whether they pass or fail.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        instance = "test.qa4sm.eu"
+        token = QA4SM_ACCESS[instance]['token']
+        cls.con = Connection(instance=instance, token=token)
+        # class cleanups run in reverse order: first delete the test
+        # uploads, then close the session. They also run if a test fails.
+        cls.addClassCleanup(cls.con.session.close)
+        cls.addClassCleanup(cleanup_test_uploads, cls.con)
+        cleanup_test_uploads(cls.con)
+
+    def test_upload_and_delete(self):
+        # the test data contains 2 variables: "soil_moisture" and
+        # "also_soil_moisture", select the second one
+        ds_name = make_test_dataset_name()
+        self.con.user_data.upload(TEST_UPLOAD_ZIP, ds_name, "v1",
+                                  variable="also_soil_moisture",
+                                  timeout=600)
+
+        files_before = self.con.user_data.files()
+        vers_id = self.con.version_id("v1", ds_name)
+        assert vers_id in files_before["version"].values
+
+        file_uuid = self.con.user_data.file_uuid(vers_id)
+        assert files_before.loc[file_uuid, "version"] == vers_id
+        available = [v["name"] for v in
+                     self.con.user_data.file(file_uuid)["all_variables"]]
+        assert sorted(available) == ["also_soil_moisture",
+                                     "soil_moisture"]
+
+        variables = self.con.variable_info(vers_id)
+        assert list(variables["short_name"]) == ["also_soil_moisture"]
+
+        # switch to the other variable
+        self.con.user_data.select_variable("soil_moisture", "v1", ds_name)
+        variables = self.con.variable_info(vers_id)
+        assert list(variables["short_name"]) == ["soil_moisture"]
+
+        self.con.user_data.delete("v1", ds_name)
+
+        files_after = self.con.user_data.files()
+        assert vers_id not in files_after["version"].values
 
 
 class TestGlobalsDotrc(unittest.TestCase):
