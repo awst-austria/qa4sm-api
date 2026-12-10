@@ -10,7 +10,7 @@ Version 0.4.0
 - Listing datasets now also lists user datasets if a login Connection with a token is used
 - User data can now be uploaded via "Connection.user_data.upload()" or via the command line command "qa4sm data upload"
 - New class "UserData" ("Connection.user_data") bundles all functions for the user's own datasets.
-- Uploaded files can be listed with "user_data.files()".
+- Uploaded files can be listed with "user_data.files()", with IDs and names of datasets, versions and variables.
 - Uploaded datasets can be deleted with "user_data.delete()".
 - Uploads of large files no longer time out after 60 seconds.
 - New command "qa4sm data delete" deletes an uploaded dataset.

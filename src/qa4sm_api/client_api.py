@@ -1049,7 +1049,8 @@ class Connection:
         datasets = self.datasets()
 
         logged_in = "Authorization" in self.session.client.headers
-        own_ids = set(self.user_data.files()["dataset"].astype(int)) \
+        own_ids = set(
+            self.user_data.files(names=False)["dataset_id"].astype(int)) \
             if logged_in else set()
 
         if dataset is not None:
@@ -1121,10 +1122,13 @@ class UserData:
     >>> qa4sm.user_data.delete("v1", "MY DATA")
     """
 
-    # columns returned by the API for each uploaded file
+    # columns of files(): IDs and names first, then the other columns
+    # returned by the API for each uploaded file ('dataset', 'version' and
+    # 'variable' are IDs in the API, they are renamed to '..._id')
     _FILE_COLUMNS = [
-        "id", "file", "original_file_size", "file_name", "owner", "dataset",
-        "version", "variable", "all_variables", "upload_date", "status",
+        "id", "dataset_id", "dataset", "version_id", "version",
+        "variable_id", "variable", "file", "original_file_size",
+        "file_name", "owner", "all_variables", "upload_date", "status",
         "error_message", "log_info", "metadata_submitted", "pk",
         "get_raw_file_path", "user_groups", "file_size",
         "owner_validation_list", "is_used_in_validation",
@@ -1144,24 +1148,55 @@ class UserData:
     def url(self, *args) -> str:
         return self.connection.url(*args)
 
-    def files(self) -> pd.DataFrame:
+    def files(self, names: bool = True) -> pd.DataFrame:
         """
         List the data files that the logged-in user has uploaded.
+
+        Parameters
+        ----------
+        names: bool, optional (default: True)
+            Look up the names of the datasets, versions and variables. This
+            needs a few extra requests. If False, the name columns are empty.
 
         Returns
         -------
         df: pd.DataFrame
             One row per uploaded file, indexed by the file UUID. Columns are
-            e.g. 'file_name', 'dataset', 'version', 'upload_date', 'status',
+            'dataset_id', 'dataset', 'version_id', 'version', 'variable_id',
+            'variable' (IDs and names; the variable is the one used in
+            validations), and e.g. 'file_name', 'upload_date', 'status',
             'file_size', 'is_used_in_validation'.
         """
         r = self.session.get(self.url("get-list-of-user-data-files"),
                              headers=self.session.headers)
+        df = pd.DataFrame(r.data).rename(columns={
+            "dataset": "dataset_id", "version": "version_id",
+            "variable": "variable_id"})
         # an empty list still gets all columns, so that selecting columns
         # works the same whether the user has uploads or not
-        df = pd.DataFrame(r.data)
         columns = list(dict.fromkeys(self._FILE_COLUMNS + list(df.columns)))
-        return df.reindex(columns=columns).set_index("id")
+        df = df.reindex(columns=columns).set_index("id")
+
+        if names and not df.empty:
+            df["dataset"] = df["dataset_id"].map(self._dataset_names())
+            df["version"] = df["version_id"].map(
+                self._names_by_id("dataset-version", df["version_id"]))
+            df["variable"] = df["variable_id"].map(
+                self._names_by_id("dataset-variable", df["variable_id"]))
+        return df
+
+    def _dataset_names(self) -> dict:
+        """ Short names of all datasets the user can access, by ID. """
+        return self.connection.datasets(exclude_no_files=False)[
+            "short_name"].to_dict()
+
+    def _names_by_id(self, endpoint: str, ids) -> dict:
+        """ Short names of the entries with the passed IDs, by ID. """
+        names = {}
+        for id_ in pd.Series(ids).dropna().unique():
+            r = self.session.get(self.url(endpoint, int(id_)))
+            names[id_] = r.data[0]["short_name"]
+        return names
 
     def file(self, file_uuid: str) -> pd.Series:
         """
@@ -1216,8 +1251,8 @@ class UserData:
         else:
             vers_id = int(version)
 
-        files = self.files()
-        uuids = files.index[files["version"] == vers_id].tolist()
+        files = self.files(names=False)
+        uuids = files.index[files["version_id"] == vers_id].tolist()
         if len(uuids) == 0:
             raise ValueError(
                 f"No uploaded data file owned by user {self.session.user} "
@@ -1435,8 +1470,10 @@ if __name__ == '__main__':
 
     con.user_data.upload(test_file, "apitest", "v1", variable="also_sm")
     vers_id = con.version_id("v1", "apitest")
-    print(con.user_data.files()[["dataset", "version", "upload_date"]])
+    print(con.user_data.files()[["dataset", "version", "variable",
+                                 "upload_date"]])
     print(con.variable_info(vers_id)[["short_name", "pretty_name"]])
 
     con.user_data.delete(vers_id)
-    print(con.user_data.files()[["dataset", "version", "upload_date"]])
+    print(con.user_data.files()[["dataset", "version", "variable",
+                                 "upload_date"]])

@@ -390,7 +390,7 @@ class TestDataOverview(unittest.TestCase):
         self.get = get
 
     def _overview(self, **kwargs):
-        files = pd.DataFrame({"dataset": [234], "version": [534]},
+        files = pd.DataFrame({"dataset_id": [234], "version_id": [534]},
                              index=pd.Index(["uuid-1"], name="id"))
         with patch.object(self.con, "datasets", return_value=self.datasets), \
                 patch.object(self.con.user_data, "files", return_value=files), \
@@ -425,7 +425,7 @@ class TestUserDataMocked(unittest.TestCase):
         self.con.session.headers = {"Authorization": "Token abc",
                                     "Content-Type": "application/json"}
         self.files = pd.DataFrame(
-            {"dataset": [234, 235], "version": [534, 535]},
+            {"dataset_id": [234, 235], "version_id": [534, 535]},
             index=pd.Index(["uuid-534", "uuid-535"], name="id"))
 
     def test_upload_request(self):
@@ -510,17 +510,51 @@ class TestUserDataMocked(unittest.TestCase):
             files = self.con.user_data.files()
         assert files.empty
         assert files.index.name == "id"
-        _ = files[["dataset", "version", "upload_date", "status"]]
+        _ = files[["dataset_id", "dataset", "version_id", "version",
+                   "variable_id", "variable", "upload_date", "status"]]
 
     def test_files_keeps_unknown_columns(self):
         data = [{"id": "uuid-1", "dataset": 1, "version": 2,
                  "new_field": "x"}]
         with patch.object(self.con.session, "_request",
                           return_value=Response(data, serialize=False)):
-            files = self.con.user_data.files()
+            files = self.con.user_data.files(names=False)
         assert files.loc["uuid-1", "new_field"] == "x"
-        assert files.loc["uuid-1", "version"] == 2
+        assert files.loc["uuid-1", "version_id"] == 2
+        assert pd.isna(files.loc["uuid-1", "version"])
         assert "upload_date" in files.columns
+
+    def test_files_names(self):
+        data = [{"id": "uuid-1", "dataset": 234, "version": 534,
+                 "variable": 600},
+                {"id": "uuid-2", "dataset": 235, "version": 535,
+                 "variable": None}]
+        names = {"dataset-version/534": "v1", "dataset-version/535": "v2",
+                 "dataset-variable/600": "also_sm"}
+
+        def request(method, url, **kwargs):
+            if url.endswith("get-list-of-user-data-files"):
+                return Response(data, serialize=False)
+            name = names[url.split("/api/")[1]]
+            return Response([{"short_name": name}], serialize=False)
+
+        datasets = pd.DataFrame({"short_name": ["MY DATA", "OTHER"]},
+                                index=[234, 235])
+        with patch.object(self.con.session, "_request",
+                          side_effect=request) as mock, \
+                patch.object(self.con, "datasets",
+                             return_value=datasets) as mock_ds:
+            files = self.con.user_data.files()
+        mock_ds.assert_called_once_with(exclude_no_files=False)
+        assert mock.call_count == 4  # list + 2 versions + 1 variable
+        assert list(files.columns[:6]) == [
+            "dataset_id", "dataset", "version_id", "version",
+            "variable_id", "variable"]
+        assert files.loc["uuid-1", ["dataset", "version", "variable"]] \
+            .tolist() == ["MY DATA", "v1", "also_sm"]
+        assert files.loc["uuid-2", ["dataset", "version"]].tolist() == \
+            ["OTHER", "v2"]
+        assert pd.isna(files.loc["uuid-2", "variable"])
 
     def test_select_variable_by_name(self):
         info = pd.Series({"status": "success",
@@ -584,7 +618,8 @@ class TestUserDataMocked(unittest.TestCase):
         mock.assert_not_called()
 
         # more than one file for the same version
-        files = pd.DataFrame({"dataset": [234, 234], "version": [534, 534]},
+        files = pd.DataFrame({"dataset_id": [234, 234],
+                              "version_id": [534, 534]},
                              index=pd.Index(["uuid-a", "uuid-b"], name="id"))
         with patch.object(self.con.user_data, "files", return_value=files), \
                 patch.object(self.con.session, "_request") as mock:
@@ -622,12 +657,8 @@ def cleanup_test_uploads(con: Connection) -> list:
     """
     def _test_versions():
         files = con.user_data.files()
-        if files.empty:
-            return []
-        names = con.datasets(exclude_no_files=False)["short_name"]
-        return [int(row["version"]) for _, row in files.iterrows()
-                if str(names.get(row["dataset"], "")).startswith(
-                    TEST_DATASET_PREFIX)]
+        return [int(row["version_id"]) for _, row in files.iterrows()
+                if str(row["dataset"]).startswith(TEST_DATASET_PREFIX)]
 
     deleted, errors = [], []
     for vers_id in _test_versions():
@@ -678,10 +709,14 @@ class TestUserDataRoundTrip(unittest.TestCase):
 
         files_before = self.con.user_data.files()
         vers_id = self.con.version_id("v1", ds_name)
-        assert vers_id in files_before["version"].values
+        assert vers_id in files_before["version_id"].values
 
         file_uuid = self.con.user_data.file_uuid(vers_id)
-        assert files_before.loc[file_uuid, "version"] == vers_id
+        assert files_before.loc[file_uuid, "version_id"] == vers_id
+        assert files_before.loc[file_uuid, "dataset"] == ds_name
+        assert files_before.loc[file_uuid, "version"] == "v1"
+        assert files_before.loc[file_uuid, "variable"] == \
+            "also_soil_moisture"
         available = [v["name"] for v in
                      self.con.user_data.file(file_uuid)["all_variables"]]
         assert sorted(available) == ["also_soil_moisture",
@@ -698,7 +733,7 @@ class TestUserDataRoundTrip(unittest.TestCase):
         self.con.user_data.delete("v1", ds_name)
 
         files_after = self.con.user_data.files()
-        assert vers_id not in files_after["version"].values
+        assert vers_id not in files_after["version_id"].values
 
 
 class TestGlobalsDotrc(unittest.TestCase):

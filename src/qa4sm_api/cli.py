@@ -486,12 +486,11 @@ def cli_delete_dataset(version, dataset, keep_dataset, yes, instance):
 
     # show what will be deleted
     file_info = qa4sm.user_data.files().loc[file_uuid]
-    ds_id, vers_id = int(file_info["dataset"]), int(file_info["version"])
-    ds_name = qa4sm.dataset_info(ds_id)["short_name"]
-    vers_name = qa4sm.version_info(vers_id)["short_name"]
+    ds_id, vers_id = int(file_info["dataset_id"]), int(file_info["version_id"])
     what = "the data file of" if keep_dataset else "the dataset"
-    description = (f"{what} {ds_name} (ID {ds_id}), version {vers_name} "
-                   f"(ID {vers_id}), file {file_info['file_name']}")
+    description = (f"{what} {file_info['dataset']} (ID {ds_id}), version "
+                   f"{file_info['version']} (ID {vers_id}), "
+                   f"file {file_info['file_name']}")
 
     if not yes:
         click.confirm(f"Delete {description} on {instance}?", abort=True)

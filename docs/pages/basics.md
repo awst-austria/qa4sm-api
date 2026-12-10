@@ -319,7 +319,10 @@ variable is not in the file.
 
 ```python
 files = qa4sm.user_data.files()        # one row per uploaded file
-print(files[["dataset", "version", "upload_date", "status"]])
+print(files[["dataset_id", "dataset", "version_id", "version", "variable", "status"]])
+#                                       dataset_id  dataset     version_id  version  variable  status
+# id
+# 4bc0542f-588f-4034-b37f-51d34ce7c00b         234  MY_DATASET         534  v1.0     sm        success
 
 # Delete the dataset with version "v1.0" of "MY_DATASET" (or pass the version ID)
 qa4sm.user_data.delete("v1.0", "MY_DATASET")
@@ -334,7 +337,7 @@ first (see below). `files()["is_used_in_validation"]` tells you if a dataset is 
 
 Only data you uploaded yourself can be deleted. If a version name is not unique (e.g. the same
 name exists in a public dataset), pass the version ID instead; you find it in
-`qa4sm.user_data.files()["version"]`.
+`qa4sm.user_data.files()["version_id"]`.
 
 ## Delete Validation Run
 

@@ -162,10 +162,9 @@ def _mock_delete_connection(mock_con):
     con = mock_con.return_value
     con.user_data.file_uuid.return_value = "uuid-1"
     con.user_data.files.return_value = pd.DataFrame(
-        {"dataset": [234], "version": [534], "file_name": ["data.zip"]},
+        {"dataset_id": [234], "dataset": ["MY DATA"], "version_id": [534],
+         "version": ["v1"], "file_name": ["data.zip"]},
         index=pd.Index(["uuid-1"], name="id"))
-    con.dataset_info.return_value = pd.Series({"short_name": "MY DATA"})
-    con.version_info.return_value = pd.Series({"short_name": "v1"})
     return con
 
 
