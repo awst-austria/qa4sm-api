@@ -168,3 +168,6 @@ Run tests:
 pip install -e ".[testing]"
 pytest
 ```
+
+Some tests log in to test.qa4sm.eu (if a token is available) and upload test data. QA4SM allows
+20 uploads per hour and user; set `QA4SM_SKIP_UPLOAD_TESTS=1` to skip the upload tests.

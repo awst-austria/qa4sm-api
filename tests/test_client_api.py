@@ -12,6 +12,7 @@ import requests
 from qa4sm_api.client_api import Connection, Session, Response, ValidationConfiguration, ValidationInstanceError
 from qa4sm_api.globals import ValidationRunNotFoundError, AuthenticationError, _write_dotrc, _load_dotrc
 from qa4sm_api.client_api import Access
+from qa4sm_api.globals import check_upload_name
 
 try:
     QA4SM_ACCESS = Access.from_available().access
@@ -556,6 +557,44 @@ class TestUserDataMocked(unittest.TestCase):
             ["OTHER", "v2"]
         assert pd.isna(files.loc["uuid-2", "variable"])
 
+    def test_files_names_deleted_meanwhile(self):
+        # the version was deleted between listing the files and looking up
+        # its name (e.g. by another script): no error, the name stays empty
+        data = [{"id": "uuid-1", "dataset": 234, "version": 534,
+                 "variable": None}]
+
+        def request(method, url, **kwargs):
+            if url.endswith("get-list-of-user-data-files"):
+                return Response(data, serialize=False)
+            response = requests.models.Response()
+            response.status_code = 404
+            raise requests.exceptions.HTTPError("404", response=response)
+
+        with patch.object(self.con.session, "_request", side_effect=request), \
+                patch.object(self.con, "datasets", return_value=pd.DataFrame(
+                    {"short_name": []}, dtype=object)):
+            files = self.con.user_data.files()
+        assert files.loc["uuid-1", "version_id"] == 534
+        assert pd.isna(files.loc["uuid-1", "version"])
+        assert pd.isna(files.loc["uuid-1", "dataset"])
+
+    def test_files_names_other_http_error(self):
+        data = [{"id": "uuid-1", "dataset": 234, "version": 534,
+                 "variable": None}]
+
+        def request(method, url, **kwargs):
+            if url.endswith("get-list-of-user-data-files"):
+                return Response(data, serialize=False)
+            response = requests.models.Response()
+            response.status_code = 500
+            raise requests.exceptions.HTTPError("500", response=response)
+
+        with patch.object(self.con.session, "_request", side_effect=request), \
+                patch.object(self.con, "datasets", return_value=pd.DataFrame(
+                    {"short_name": []}, dtype=object)):
+            with pytest.raises(requests.exceptions.HTTPError):
+                self.con.user_data.files()
+
     def test_select_variable_by_name(self):
         info = pd.Series({"status": "success",
                           "all_variables": [{"name": "sm"},
@@ -635,20 +674,40 @@ class TestUserDataMocked(unittest.TestCase):
                 self.con.user_data.delete("v1", "MY DATA")
 
 
-# All datasets that the tests upload get this prefix (+ a random suffix), so
-# that leftovers from failed or aborted test runs can be found and deleted.
+# All datasets that the tests upload get a name
+#   qa4smapi-pytest-<run id>-<random>
+# so that leftovers from failed or aborted test runs can be found and deleted.
+# Several test runs (e.g. the CI jobs for different Python versions) can use
+# the same account at the same time, so a test run only deletes its own
+# uploads, and uploads of other runs only when they are old (i.e. that run
+# must have ended without cleaning up).
 TEST_DATASET_PREFIX = "qa4smapi-pytest-"
+TEST_RUN_PREFIX = f"{TEST_DATASET_PREFIX}{uuid.uuid4().hex[:6]}-"
+# GitHub stops jobs after 6 hours, any run that uploaded data before this
+# is over
+STALE_UPLOAD_AGE = pd.Timedelta(hours=24)
 
 
 def make_test_dataset_name() -> str:
-    """ Unique name for a test upload (max. 30 characters). """
-    return f"{TEST_DATASET_PREFIX}{uuid.uuid4().hex[:8]}"
+    """ Unique name for a test upload of this test run (27 characters). """
+    return f"{TEST_RUN_PREFIX}{uuid.uuid4().hex[:4]}"
 
 
-def cleanup_test_uploads(con: Connection) -> list:
+def cleanup_test_uploads(con: Connection, prefix: str = TEST_RUN_PREFIX,
+                         older_than: pd.Timedelta = None) -> list:
     """
-    Delete all uploads of the logged-in user whose dataset name starts with
-    TEST_DATASET_PREFIX. Raises an error if any of them can't be deleted.
+    Delete the uploads of the logged-in user whose dataset name starts with
+    prefix (by default: the uploads of this test run). Raises an error if
+    any of them is still there afterwards.
+
+    Parameters
+    ----------
+    con: Connection
+        Logged-in connection.
+    prefix: str, optional
+        Dataset name prefix of the uploads to delete.
+    older_than: pd.Timedelta, optional
+        Only delete uploads that are older than this.
 
     Returns
     -------
@@ -657,8 +716,15 @@ def cleanup_test_uploads(con: Connection) -> list:
     """
     def _test_versions():
         files = con.user_data.files()
-        return [int(row["version_id"]) for _, row in files.iterrows()
-                if str(row["dataset"]).startswith(TEST_DATASET_PREFIX)]
+        selected = files["dataset"].astype(str).str.startswith(prefix)
+        if older_than is not None:
+            # e.g. "2023-02-16T10:42:16Z" or "2026-12-10T15:18:35.595511Z",
+            # uploads without a date are not deleted
+            cutoff = pd.Timestamp.now(tz="UTC") - older_than
+            is_old = files["upload_date"].map(
+                lambda d: isinstance(d, str) and pd.Timestamp(d) < cutoff)
+            selected &= is_old.astype(bool)
+        return files.loc[selected, "version_id"].astype(int).tolist()
 
     deleted, errors = [], []
     for vers_id in _test_versions():
@@ -666,26 +732,101 @@ def cleanup_test_uploads(con: Connection) -> list:
             con.user_data.delete(vers_id)
             deleted.append(vers_id)
         except Exception as e:
+            # e.g. another test run deleted it at the same time
             errors.append(f"version {vers_id}: {e}")
 
     remaining = _test_versions()
-    if errors or remaining:
+    if remaining:
         raise RuntimeError(
             f"Could not delete test uploads {remaining} on "
             f"{con.session.instance}: {errors}")
     return deleted
 
 
+class TestCleanupTestUploads(unittest.TestCase):
+    """ The cleanup only deletes this run's uploads, or old leftovers. """
+
+    def setUp(self):
+        self.con = Connection(instance="test.qa4sm.eu", token="None")
+        now = pd.Timestamp.now(tz="UTC")
+        old = (now - pd.Timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new = (now - pd.Timedelta(minutes=5)).strftime(
+            "%Y-%m-%dT%H:%M:%S.%fZ")
+        other_run = f"{TEST_DATASET_PREFIX}ffffff-0001"
+        self.files = pd.DataFrame({
+            "dataset": [make_test_dataset_name(), other_run,
+                        f"{TEST_DATASET_PREFIX}ffffff-0002", "MY DATA",
+                        "MY OLD DATA"],
+            "version_id": [1, 2, 3, 4, 5],
+            "upload_date": [new, new, old, new, old]},
+            index=pd.Index(["a", "b", "c", "d", "e"], name="id"))
+        self.deleted = []
+
+    def _cleanup(self, *args, **kwargs):
+        def files(*_, **__):
+            return self.files[~self.files["version_id"].isin(self.deleted)]
+
+        with patch.object(self.con.user_data, "files", side_effect=files), \
+                patch.object(self.con.user_data, "delete",
+                             side_effect=self.deleted.append):
+            return cleanup_test_uploads(self.con, *args, **kwargs)
+
+    def test_only_this_run(self):
+        assert self._cleanup() == [1]
+
+    def test_old_leftovers_of_other_runs(self):
+        # the other run's recent upload (2) is kept, user data is never
+        # touched
+        assert self._cleanup(TEST_DATASET_PREFIX,
+                             older_than=STALE_UPLOAD_AGE) == [3]
+
+    def test_delete_fails_but_gone(self):
+        # e.g. another run deleted the upload at the same time: no error
+        def delete(vers_id):
+            self.deleted.append(vers_id)
+            raise requests.exceptions.HTTPError("404 Not Found")
+
+        with patch.object(self.con.user_data, "files", side_effect=lambda *a,
+                          **k: self.files[~self.files["version_id"].isin(
+                              self.deleted)]), \
+                patch.object(self.con.user_data, "delete",
+                             side_effect=delete):
+            assert cleanup_test_uploads(self.con) == []
+
+    def test_delete_fails_still_there(self):
+        with patch.object(self.con.user_data, "files",
+                          return_value=self.files), \
+                patch.object(self.con.user_data, "delete",
+                             side_effect=ValueError("server error")):
+            with pytest.raises(RuntimeError, match="server error"):
+                cleanup_test_uploads(self.con)
+
+    def test_names(self):
+        name = make_test_dataset_name()
+        assert name.startswith(TEST_RUN_PREFIX)
+        assert len(name) <= 30
+        check_upload_name(name)
+
+
+# QA4SM allows 20 uploads per hour and user. Set QA4SM_SKIP_UPLOAD_TESTS=1
+# to skip the tests that upload data, e.g. in all but one CI job.
+SKIP_UPLOAD_TESTS = os.environ.get(
+    "QA4SM_SKIP_UPLOAD_TESTS", "").strip().lower() in ("1", "true", "yes")
+
+
 @pytest.mark.skipif(QA4SM_ACCESS is None or
                     "test.qa4sm.eu" not in QA4SM_ACCESS,
                     reason="No Access credentials available.")
+@pytest.mark.skipif(SKIP_UPLOAD_TESTS,
+                    reason="Upload tests disabled (QA4SM_SKIP_UPLOAD_TESTS).")
 class TestUserDataRoundTrip(unittest.TestCase):
     """
     Upload test data to test.qa4sm.eu, then delete it again.
 
-    Test uploads from earlier runs that were not deleted are removed before
-    the tests start. Uploads of this run are removed after the tests,
-    whether they pass or fail.
+    Uploads of this test run are removed after the tests, whether they pass
+    or fail. Before the tests, old leftovers of earlier test runs are removed
+    (but not the uploads of other test runs that are running at the same
+    time).
     """
 
     @classmethod
@@ -696,8 +837,9 @@ class TestUserDataRoundTrip(unittest.TestCase):
         # class cleanups run in reverse order: first delete the test
         # uploads, then close the session. They also run if a test fails.
         cls.addClassCleanup(cls.con.session.close)
-        cls.addClassCleanup(cleanup_test_uploads, cls.con)
-        cleanup_test_uploads(cls.con)
+        cls.addClassCleanup(cleanup_test_uploads, cls.con, TEST_RUN_PREFIX)
+        cleanup_test_uploads(cls.con, TEST_DATASET_PREFIX,
+                             older_than=STALE_UPLOAD_AGE)
 
     def test_upload_and_delete(self):
         # the test data contains 2 variables: "soil_moisture" and

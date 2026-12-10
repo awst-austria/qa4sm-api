@@ -1191,10 +1191,19 @@ class UserData:
             "short_name"].to_dict()
 
     def _names_by_id(self, endpoint: str, ids) -> dict:
-        """ Short names of the entries with the passed IDs, by ID. """
+        """
+        Short names of the entries with the passed IDs, by ID. Entries that
+        don't exist (anymore), e.g. because they were deleted in the
+        meantime, are skipped.
+        """
         names = {}
         for id_ in pd.Series(ids).dropna().unique():
-            r = self.session.get(self.url(endpoint, int(id_)))
+            try:
+                r = self.session.get(self.url(endpoint, int(id_)))
+            except requests.exceptions.HTTPError as e:
+                if e.response is not None and e.response.status_code == 404:
+                    continue
+                raise
             names[id_] = r.data[0]["short_name"]
         return names
 
